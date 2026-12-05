@@ -256,6 +256,14 @@ public actor GoogleDriveClient: CloudDrive {
 
         let (data, resp) = try await session.data(for: req)
         try validateHTTP(resp, data: data)
+        if let http = resp as? HTTPURLResponse,
+           http.statusCode == 200,
+           offset > 0 || data.count > length {
+            guard offset < Int64(data.count) else { return Data() }
+            let start = Int(offset)
+            let end = min(data.count, start + length)
+            return data.subdata(in: start..<end)
+        }
         return data
     }
 

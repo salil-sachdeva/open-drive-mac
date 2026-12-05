@@ -82,6 +82,7 @@ public final class OpenDriveAppViewModel: ObservableObject {
     @Published public var selectedSettingsTab: SettingsTab = .general
     @Published public var accounts: [CloudAccount] = []
     @Published public var unlockedAccountIds: Set<String> = []
+    @Published public var expiredAccountIds: Set<String> = []
     @Published public var pendingUploads: [UploadRecord] = []
     @Published public var pinnedItems: [PaletteSearchHit] = []
     @Published public var recentFolders: [RecentFolderRecord] = []
@@ -431,7 +432,7 @@ public final class OpenDriveAppViewModel: ObservableObject {
         oauthStatusMessage = "Sign-in cancelled."
     }
 
-    public func signInWithGoogleBrowser(displayName: String) async {
+    public func signInWithGoogleBrowser(displayName: String, reconnectingAccountId: String? = nil) async {
         guard !isSeedMode else {
             oauthStatusIsError = false
             oauthStatusMessage = "Sample preview mode — sign-in is disabled."
@@ -484,15 +485,35 @@ public final class OpenDriveAppViewModel: ObservableObject {
                 codeVerifier: pkce.verifier
             )
 
-            let accountId = UUID().uuidString.lowercased()
-            try await KeychainStore.shared.saveOAuthTokens(tokens, for: accountId)
+            let candidateId = reconnectingAccountId ?? UUID().uuidString.lowercased()
+            try await KeychainStore.shared.saveOAuthTokens(tokens, for: candidateId)
 
             let client = GoogleDriveClient(
-                accountId: accountId,
+                accountId: candidateId,
                 clientId: trimmedClientId,
                 clientSecret: secret.isEmpty ? nil : secret
             )
             let email = (try? await client.fetchUserEmail()) ?? nil
+
+            if let existing = reconnectingAccountId.flatMap({ id in accounts.first(where: { $0.id == id }) })
+                ?? email.flatMap({ e in accounts.first(where: { $0.email?.caseInsensitiveCompare(e) == .orderedSame }) }) {
+                if existing.id != candidateId {
+                    try await KeychainStore.shared.saveOAuthTokens(tokens, for: existing.id)
+                    try? await KeychainStore.shared.deleteOAuthTokens(for: candidateId)
+                }
+                expiredAccountIds.remove(existing.id)
+                saveAccounts()
+                await refreshStorageQuotas()
+                if !mountManager.isMounted {
+                    mountManager.mountFilesystem()
+                }
+                statusBanner = "Reconnected \(existing.displayName)"
+                oauthStatusIsError = false
+                oauthStatusMessage = "Reconnected \(existing.displayName)."
+                return
+            }
+
+            let accountId = candidateId
             let workspace = try await client.ensureWorkspace(wholeDrive: wholeDriveMode)
 
             var account = CloudAccount(
@@ -664,8 +685,16 @@ public final class OpenDriveAppViewModel: ObservableObject {
 
         for account in accounts {
             let client = GoogleDriveClient(accountId: account.id, clientId: trimmedClientId, clientSecret: secret)
-            if let quota = try? await client.fetchStorageQuota() {
-                storageQuotasByAccountId[account.id] = quota
+            do {
+                if let quota = try await client.fetchStorageQuota() {
+                    storageQuotasByAccountId[account.id] = quota
+                }
+                expiredAccountIds.remove(account.id)
+            } catch let err as GoogleDriveError where err.isAuthExpired {
+                expiredAccountIds.insert(account.id)
+                statusBanner = "Google Drive session expired — reconnect to open files"
+            } catch {
+                // Ignore transient offline/network errors during background quota refresh.
             }
         }
     }

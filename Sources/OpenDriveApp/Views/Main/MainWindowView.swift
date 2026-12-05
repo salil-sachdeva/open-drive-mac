@@ -182,6 +182,32 @@ struct MainWindowView: View {
                     .fill(ODTheme.hairline)
                     .frame(height: 0.5)
 
+                if let expiredAcc = viewModel.accounts.first(where: { viewModel.expiredAccountIds.contains($0.id) }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Google Drive session expired — reconnect to open files")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(viewModel.isOAuthInProgress ? "Reconnecting…" : "Reconnect") {
+                            guard !viewModel.isSeedMode else { return }
+                            Task {
+                                await viewModel.signInWithGoogleBrowser(
+                                    displayName: expiredAcc.displayName,
+                                    reconnectingAccountId: expiredAcc.id
+                                )
+                            }
+                        }
+                        .buttonStyle(ODPillButtonStyle(variant: .primary, compact: true))
+                        .disabled(viewModel.isOAuthInProgress)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+
                 HStack(spacing: 10) {
                     Text("Mount Path")
                         .font(.caption.weight(.medium))

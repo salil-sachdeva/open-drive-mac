@@ -306,6 +306,19 @@ struct SettingsView: View {
                                     }
                                 }
                                 Spacer()
+                                if viewModel.expiredAccountIds.contains(acc.id) {
+                                    Button(viewModel.isOAuthInProgress ? "Reconnecting…" : "Reconnect") {
+                                        guard !viewModel.isSeedMode else { return }
+                                        Task {
+                                            await viewModel.signInWithGoogleBrowser(
+                                                displayName: acc.displayName,
+                                                reconnectingAccountId: acc.id
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(ODPillButtonStyle(variant: .primary, compact: true))
+                                    .disabled(viewModel.isOAuthInProgress)
+                                }
                                 AccountScopePicker(account: acc, viewModel: viewModel)
                                 AccountRenameButton(account: acc, viewModel: viewModel, usePillStyle: true)
                                 Button("Remove", role: .destructive) {

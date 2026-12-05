@@ -14,6 +14,33 @@ struct MenuBarRootView: View {
         VStack(alignment: .leading, spacing: 9) {
             statusHeader
 
+            if let expiredAcc = viewModel.accounts.first(where: { viewModel.expiredAccountIds.contains($0.id) }) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("Session expired")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Spacer()
+                    Button(viewModel.isOAuthInProgress ? "Reconnecting…" : "Reconnect") {
+                        guard !viewModel.isSeedMode else { return }
+                        OpenDriveAppDelegate.shared?.closeStatusPopover()
+                        Task {
+                            await viewModel.signInWithGoogleBrowser(
+                                displayName: expiredAcc.displayName,
+                                reconnectingAccountId: expiredAcc.id
+                            )
+                        }
+                    }
+                    .buttonStyle(ODPillButtonStyle(variant: .primary, compact: true))
+                    .disabled(viewModel.isOAuthInProgress)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             searchRow
 
             if !viewModel.searchResults.isEmpty && !viewModel.searchQuery.isEmpty {
@@ -39,13 +66,19 @@ struct MenuBarRootView: View {
             VStack(spacing: 1) {
                 ODMenuActionRow(title: "Open in Finder", systemImage: "folder", shortcut: "⌘O") {
                     guard !viewModel.isSeedMode else { return }
+                    OpenDriveAppDelegate.shared?.closeStatusPopover()
                     NSWorkspace.shared.open(viewModel.mountManager.activeMountURL)
                 }
                 ODMenuActionRow(title: "Open Main Window", systemImage: "macwindow") {
-                    presentWindow { openWindow(id: "main") }
+                    if let delegate = OpenDriveAppDelegate.shared {
+                        delegate.showMainWindow()
+                    } else {
+                        presentWindow { openWindow(id: "main") }
+                    }
                 }
                 ODMenuActionRow(title: "Global Search", systemImage: "magnifyingglass", shortcut: "⌃⌥F") {
-                    viewModel.paletteController?.togglePalette()
+                    OpenDriveAppDelegate.shared?.closeStatusPopover()
+                    viewModel.paletteController?.showPalette()
                 }
                 ODMenuActionRow(title: "Refresh Sync", systemImage: "arrow.clockwise", shortcut: "⌘R") {
                     guard !viewModel.isSeedMode else { return }
@@ -58,7 +91,11 @@ struct MenuBarRootView: View {
             Rectangle().fill(ODTheme.hairline).frame(height: 0.5)
             VStack(spacing: 1) {
                 ODMenuActionRow(title: "Settings…", systemImage: "gearshape", shortcut: "⌘,") {
-                    presentWindow { openSettings() }
+                    if let delegate = OpenDriveAppDelegate.shared {
+                        delegate.showSettingsWindow()
+                    } else {
+                        presentWindow { openSettings() }
+                    }
                 }
                 ODMenuActionRow(title: "Clear Local Cache", systemImage: "internaldrive") {
                     guard !viewModel.isSeedMode else { return }
@@ -181,7 +218,8 @@ struct MenuBarRootView: View {
                 }
 
             Button {
-                viewModel.paletteController?.togglePalette()
+                OpenDriveAppDelegate.shared?.closeStatusPopover()
+                viewModel.paletteController?.showPalette()
             } label: {
                 Text("⌃⌥F")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -308,7 +346,11 @@ struct MenuBarRootView: View {
                     Spacer()
                     Button("Open Settings…") {
                         viewModel.selectedSettingsTab = .accounts
-                        presentWindow { openSettings() }
+                        if let delegate = OpenDriveAppDelegate.shared {
+                            delegate.showSettingsWindow()
+                        } else {
+                            presentWindow { openSettings() }
+                        }
                     }
                     .buttonStyle(ODPillButtonStyle(variant: .primary, compact: true))
                 }

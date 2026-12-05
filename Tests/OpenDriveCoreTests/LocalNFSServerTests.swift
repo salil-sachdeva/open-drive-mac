@@ -1,5 +1,11 @@
+import AVFoundation
+import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
+import ImageIO
+import PDFKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import OpenDriveCore
 
@@ -444,6 +450,421 @@ final class LocalNFSServerTests: XCTestCase {
         XCTAssertEqual(Self.decodeUInt64(try mntReader.readOpaque()), DriveVolume.rootItemId)
 
         await server.stop()
+    }
+
+    func testGoogleDriveErrorIsAuthExpired() {
+        XCTAssertTrue(GoogleDriveError.missingCredentials.isAuthExpired)
+        XCTAssertTrue(GoogleDriveError.httpError(401, "Unauthorized").isAuthExpired)
+        XCTAssertTrue(GoogleDriveError.oauthFailed("Token refresh HTTP error: {\"error\": \"invalid_grant\", \"error_description\": \"Token has been expired or revoked.\"}").isAuthExpired)
+        XCTAssertTrue(GoogleDriveError.oauthFailed("Access token revoked").isAuthExpired)
+        XCTAssertFalse(GoogleDriveError.httpError(500, "Internal Server Error").isAuthExpired)
+        XCTAssertFalse(GoogleDriveError.invalidResponse("Bad JSON").isAuthExpired)
+    }
+
+    func testPopularFileTypesStreamRandomAccessAndDecodeOverNFSv3() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nfs-formats-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = try MetadataStore(databaseURL: tempDir.appendingPathComponent("nfs.sqlite"))
+        let cache = try ChunkCache(cacheDirectory: tempDir.appendingPathComponent("chunks"))
+        let mockDrive = MockGoogleDrive()
+
+        let account = CloudAccount(
+            id: "gdrive-formats",
+            displayName: "My Drive",
+            rootId: "root-folder-id",
+            trashId: "trash-folder-id"
+        )
+        try await store.upsertAccount(account)
+
+        // Generate 19 real files covering 18 popular extensions (+ faststart vs moov-at-end MP4)
+        var originals: [(name: String, mime: String, data: Data)] = []
+
+        let faststartURL = tempDir.appendingPathComponent("sample-faststart.mp4")
+        try await Self.generateSampleVideo(to: faststartURL, fileType: .mp4, optimizeForNetworkUse: true, frameCount: 15)
+        originals.append(("sample-faststart.mp4", "video/mp4", try Data(contentsOf: faststartURL)))
+
+        let moovEndURL = tempDir.appendingPathComponent("sample-moov-end.mp4")
+        try await Self.generateSampleVideo(to: moovEndURL, fileType: .mp4, optimizeForNetworkUse: false, frameCount: 45)
+        originals.append(("sample-moov-end.mp4", "video/mp4", try Data(contentsOf: moovEndURL)))
+
+        let movURL = tempDir.appendingPathComponent("sample.mov")
+        try await Self.generateSampleVideo(to: movURL, fileType: .mov, optimizeForNetworkUse: true, frameCount: 15)
+        originals.append(("sample.mov", "video/quicktime", try Data(contentsOf: movURL)))
+
+        let m4aURL = tempDir.appendingPathComponent("sample.m4a")
+        try await Self.generateSampleM4A(to: m4aURL)
+        originals.append(("sample.m4a", "audio/mp4", try Data(contentsOf: m4aURL)))
+
+        let wavURL = tempDir.appendingPathComponent("sample.wav")
+        try Self.generateSampleWAV(to: wavURL)
+        originals.append(("sample.wav", "audio/wav", try Data(contentsOf: wavURL)))
+
+        for (ext, utType, mime) in [
+            ("png", UTType.png, "image/png"),
+            ("jpg", UTType.jpeg, "image/jpeg"),
+            ("heic", UTType.heic, "image/heic"),
+            ("gif", UTType.gif, "image/gif"),
+            ("tiff", UTType.tiff, "image/tiff")
+        ] {
+            let imgData = try Self.generateSampleImage(utType: utType)
+            originals.append(("sample.\(ext)", mime, imgData))
+        }
+
+        let svgData = Data("""
+        <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+          <rect width="64" height="64" fill="#2563eb"/>
+        </svg>
+        """.utf8)
+        originals.append(("sample.svg", "image/svg+xml", svgData))
+
+        originals.append(("sample.pdf", "application/pdf", try Self.generateSamplePDF()))
+
+        let attrStr = NSAttributedString(string: "Open Drive RTF test")
+        let rtfData = try attrStr.data(
+            from: NSRange(location: 0, length: attrStr.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+        )
+        originals.append(("sample.rtf", "application/rtf", rtfData))
+
+        originals.append(("sample.txt", "text/plain", Data("Hello from Open Drive NFSv3!\n".utf8)))
+        originals.append(("sample.json", "application/json", Data("{\"ok\":true,\"items\":[1,2,3]}".utf8)))
+        originals.append(("sample.csv", "text/csv", Data("name,size\nsample,42\n".utf8)))
+
+        let zipData = try Self.generateSampleZip(in: tempDir)
+        for (ext, mime) in [
+            ("zip", "application/zip"),
+            ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        ] {
+            originals.append(("sample.\(ext)", mime, zipData))
+        }
+
+        for (idx, entry) in originals.enumerated() {
+            let item = DriveItem(
+                driveId: "fmt-\(idx)",
+                parentId: "root-folder-id",
+                name: entry.name,
+                isFolder: false,
+                size: Int64(entry.data.count),
+                mime: entry.mime,
+                version: "v1"
+            )
+            try await store.upsertItem(item)
+            await mockDrive.seedFile(item: item, data: entry.data)
+        }
+
+        // 64 KiB chunk size ensures multi-chunk streaming and random-access tail seeks on MP4/MOV
+        let reader = RangeReader(cache: cache, chunkSize: 64 * 1024) { driveId, offset, length in
+            try await mockDrive.downloadByteRange(driveId: driveId, offset: offset, length: length)
+        }
+        let volume = try DriveVolume(scratchDirectory: tempDir.appendingPathComponent("scratch"))
+        await volume.registerCloudStack(
+            DriveVolume.MountedCloudStack(
+                account: account,
+                store: store,
+                client: mockDrive,
+                reader: reader,
+                uploader: UploadEngine(store: store, client: mockDrive),
+                syncer: SyncEngine(accountId: account.id, store: store, client: mockDrive, cache: cache),
+                cache: cache
+            )
+        )
+
+        let server = LocalNFSServer(driveVolume: volume)
+        let port = try await server.start()
+        let rpc = try NFSBlockingRPCClient(port: port)
+        defer { rpc.close() }
+
+        var mntArgs = TestXDRWriter()
+        mntArgs.writeString("/Open Drive")
+        let mntReply = try rpc.call(program: 100_005, version: 3, procedure: 1, args: mntArgs.data)
+        var mntReader = TestXDRReader(data: mntReply)
+        XCTAssertEqual(try mntReader.readUInt32(), 0)
+        let rootFH = try mntReader.readOpaque()
+
+        func nfsRead(fh: Data, offset: UInt64, count: UInt32) throws -> (data: Data, eof: Bool) {
+            var readArgs = TestXDRWriter()
+            readArgs.writeOpaque(fh)
+            readArgs.writeUInt64(offset)
+            readArgs.writeUInt32(count)
+            let reply = try rpc.call(program: 100_003, version: 3, procedure: 6, args: readArgs.data)
+            var rr = TestXDRReader(data: reply)
+            XCTAssertEqual(try rr.readUInt32(), 0)
+            try rr.skipPostOpAttr()
+            _ = try rr.readUInt32()
+            let eof = (try rr.readUInt32()) != 0
+            let bytes = try rr.readOpaque()
+            return (bytes, eof)
+        }
+
+        let readbackDir = tempDir.appendingPathComponent("readback")
+        try FileManager.default.createDirectory(at: readbackDir, withIntermediateDirectories: true)
+
+        for entry in originals {
+            var lookupArgs = TestXDRWriter()
+            lookupArgs.writeOpaque(rootFH)
+            lookupArgs.writeString(entry.name)
+            let lookupReply = try rpc.call(program: 100_003, version: 3, procedure: 3, args: lookupArgs.data)
+            var lr = TestXDRReader(data: lookupReply)
+            XCTAssertEqual(try lr.readUInt32(), 0, "LOOKUP failed for \(entry.name)")
+            let fh = try lr.readOpaque()
+
+            let gaReply = try rpc.call(program: 100_003, version: 3, procedure: 1, args: TestXDRWriter.fhArg(fh))
+            var gar = TestXDRReader(data: gaReply)
+            XCTAssertEqual(try gar.readUInt32(), 0)
+            let attrs = try gar.readFattr3()
+            XCTAssertEqual(attrs.size, UInt64(entry.data.count), "Size mismatch for \(entry.name)")
+
+            if entry.name == "sample-moov-end.mp4" {
+                let headProbe = try nfsRead(fh: fh, offset: 0, count: 16_384)
+                XCTAssertEqual(headProbe.data, entry.data.prefix(headProbe.data.count))
+                let tailLen = min(16_384, entry.data.count)
+                let tailOffset = UInt64(entry.data.count - tailLen)
+                let tailProbe = try nfsRead(fh: fh, offset: tailOffset, count: UInt32(tailLen))
+                XCTAssertEqual(tailProbe.data, entry.data.suffix(tailLen))
+            }
+
+            var assembled = Data(capacity: entry.data.count)
+            var cursor: UInt64 = 0
+            while true {
+                let chunk = try nfsRead(fh: fh, offset: cursor, count: 32_768)
+                assembled.append(chunk.data)
+                cursor += UInt64(chunk.data.count)
+                if chunk.eof || chunk.data.isEmpty { break }
+            }
+            XCTAssertEqual(assembled, entry.data, "Byte-for-byte mismatch for \(entry.name)")
+
+            let outURL = readbackDir.appendingPathComponent(entry.name)
+            try assembled.write(to: outURL)
+            let ext = outURL.pathExtension.lowercased()
+
+            switch ext {
+            case "mp4", "mov", "m4a":
+                let asset = AVURLAsset(url: outURL)
+                let playable = try await asset.load(.isPlayable)
+                let readable = try await asset.load(.isReadable)
+                let tracks = try await asset.load(.tracks)
+                let duration = try await asset.load(.duration)
+                XCTAssertTrue(playable, "\(entry.name) should be playable")
+                XCTAssertTrue(readable, "\(entry.name) should be readable")
+                XCTAssertFalse(tracks.isEmpty, "\(entry.name) should have tracks")
+                XCTAssertGreaterThan(duration.seconds, 0, "\(entry.name) duration > 0")
+            case "wav":
+                let audioFile = try AVAudioFile(forReading: outURL)
+                XCTAssertGreaterThan(audioFile.length, 0)
+            case "png", "jpg", "heic", "gif", "tiff":
+                let src = CGImageSourceCreateWithData(assembled as CFData, nil)
+                XCTAssertNotNil(src, "\(entry.name) CGImageSource")
+                let img = src.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+                XCTAssertEqual(img?.width, 64, "\(entry.name) width")
+                XCTAssertEqual(img?.height, 64, "\(entry.name) height")
+            case "svg":
+                XCTAssertTrue(XMLParser(data: assembled).parse(), "Valid SVG XML")
+            case "pdf":
+                let pdf = PDFDocument(data: assembled)
+                XCTAssertEqual(pdf?.pageCount, 1)
+            case "rtf":
+                let parsed = NSAttributedString(rtf: assembled, documentAttributes: nil)
+                XCTAssertFalse(parsed?.string.isEmpty ?? true)
+            case "json":
+                _ = try JSONSerialization.jsonObject(with: assembled)
+            case "zip", "docx", "xlsx", "pptx":
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+                proc.arguments = ["-t", "-qq", outURL.path]
+                try proc.run()
+                proc.waitUntilExit()
+                XCTAssertEqual(proc.terminationStatus, 0, "\(entry.name) unzip -t failed")
+            case "txt", "csv":
+                let str = String(data: assembled, encoding: .utf8)
+                XCTAssertNotNil(str)
+                XCTAssertFalse(str?.isEmpty ?? true)
+            default:
+                XCTFail("Unhandled extension \(ext)")
+            }
+        }
+
+        await server.stop()
+    }
+
+    private static func generateSampleVideo(
+        to url: URL,
+        fileType: AVFileType,
+        optimizeForNetworkUse: Bool,
+        frameCount: Int
+    ) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: fileType)
+        writer.shouldOptimizeForNetworkUse = optimizeForNetworkUse
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 320,
+            AVVideoHeightKey: 240
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 320,
+                kCVPixelBufferHeightKey as String: 240
+            ]
+        )
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        for i in 0..<frameCount {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, 320, 240, kCVPixelFormatType_32BGRA, nil, &pb)
+            if let pb {
+                CVPixelBufferLockBaseAddress(pb, [])
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+                    let ptr = base.assumingMemoryBound(to: UInt8.self)
+                    for y in 0..<240 {
+                        for x in 0..<320 {
+                            let p = y * bytesPerRow + x * 4
+                            ptr[p] = UInt8((x + i * 11) & 0xFF)
+                            ptr[p + 1] = UInt8((y + i * 7) & 0xFF)
+                            ptr[p + 2] = UInt8((i * 19) & 0xFF)
+                            ptr[p + 3] = 255
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, [])
+                adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: 30))
+            }
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        if let err = writer.error { throw err }
+    }
+
+    private static func generateSampleM4A(to url: URL) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 44_100,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 64_000
+        ]
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        let frames = 22_050
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 44_100,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var fmt: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &fmt)
+
+        var blockBuf: CMBlockBuffer?
+        CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: frames * 2, blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: frames * 2, flags: 0, blockBufferOut: &blockBuf)
+        var samples = [Int16](repeating: 0, count: frames)
+        for i in 0..<frames {
+            samples[i] = Int16(sin(2.0 * .pi * 440.0 * Double(i) / 44_100.0) * 8000.0)
+        }
+        samples.withUnsafeBytes { raw in
+            if let blockBuf, let base = raw.baseAddress {
+                CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blockBuf, offsetIntoDestination: 0, dataLength: frames * 2)
+            }
+        }
+        var sampleBuf: CMSampleBuffer?
+        CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault, dataBuffer: blockBuf!, formatDescription: fmt!, sampleCount: frames, presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &sampleBuf)
+        if let sampleBuf {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            input.append(sampleBuf)
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        if let err = writer.error { throw err }
+    }
+
+    private static func generateSampleWAV(to url: URL) throws {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_192)!
+        buf.frameLength = 8_192
+        if let ch = buf.floatChannelData?[0] {
+            for i in 0..<Int(buf.frameLength) {
+                ch[i] = Float(sin(2.0 * .pi * 440.0 * Double(i) / 44_100.0) * 0.25)
+            }
+        }
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buf)
+    }
+
+    private static func generateSampleImage(utType: UTType) throws -> Data {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bytesPerRow: 64 * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 0.15, green: 0.45, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        let cgImg = ctx.makeImage()!
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, utType.identifier as CFString, 1, nil) else {
+            throw POSIXError(.EINVAL)
+        }
+        CGImageDestinationAddImage(dest, cgImg, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw POSIXError(.EIO)
+        }
+        return out as Data
+    }
+
+    private static func generateSamplePDF() throws -> Data {
+        let out = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 200, height: 200)
+        guard let consumer = CGDataConsumer(data: out as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else {
+            throw POSIXError(.EINVAL)
+        }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(red: 0.2, green: 0.6, blue: 0.3, alpha: 1.0)
+        ctx.fill(CGRect(x: 20, y: 20, width: 160, height: 160))
+        ctx.endPDFPage()
+        ctx.closePDF()
+        return out as Data
+    }
+
+    private static func generateSampleZip(in dir: URL) throws -> Data {
+        let src = dir.appendingPathComponent("zip-entry.txt")
+        let zipOut = dir.appendingPathComponent("sample-archive.zip")
+        try Data("zip payload".utf8).write(to: src)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        proc.currentDirectoryURL = dir
+        proc.arguments = ["-q", zipOut.path, src.lastPathComponent]
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            throw POSIXError(.EIO)
+        }
+        return try Data(contentsOf: zipOut)
     }
 
     private static func decodeUInt64(_ data: Data) -> UInt64 {
